@@ -3182,6 +3182,31 @@ static AVM_INLINE int evaluate_motion_mode_trial(
           NULL, &curr_sse, NULL, NULL, NULL);
       int64_t est_rd =
           RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
+      if (args->last_best_rd.fast_rd > est_rd) {
+        args->last_best_rd.fast_rd = est_rd;
+        int mv_rate = 0;
+        if (cm->seq_params.enable_adaptive_mvd && allow_amvd_mode(mbmi->mode)) {
+          const int is_adaptive_mvd = enable_adaptive_mvd_resolution(cm, mbmi);
+          const int jmvd_base_ref_list = get_joint_mvd_base_ref_list(cm, mbmi);
+          for (int ref = 0; ref < 1 + has_second_ref(mbmi); ++ref) {
+            if (have_newmv_in_each_reference(mbmi->mode) ||
+                (ref == 0 && (mbmi->mode == NEW_NEARMV ||
+                              mbmi->mode == NEW_NEARMV_OPTFLOW ||
+                              (is_joint_mvd_coding_mode(mbmi->mode) &&
+                               jmvd_base_ref_list == 0))) ||
+                (ref == 1 && (mbmi->mode == NEAR_NEWMV ||
+                              mbmi->mode == NEAR_NEWMV_OPTFLOW ||
+                              (is_joint_mvd_coding_mode(mbmi->mode) &&
+                               jmvd_base_ref_list == 1)))) {
+              const int_mv ref_mv = av2_get_ref_mv(x, ref);
+              mv_rate += av2_mv_bit_cost(&mbmi->mv[ref].as_mv, &ref_mv.as_mv,
+                                         mbmi->pb_mv_precision, &x->mv_costs,
+                                         MV_COST_WEIGHT, is_adaptive_mvd);
+            }
+          }
+        }
+        args->last_mv_rate = mv_rate;
+      }
       update_inter_mode_rd(args, mbmi, est_rd, 1);
       if (prune_motion_mode(est_rd, top_motion_mode_model_rd, cm, xd, bsize,
                             x->inter_mode_prune_top))
@@ -3198,6 +3223,31 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       return -1;
     }
     const int64_t curr_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
+    if (args->last_best_rd.full_rd > curr_rd) {
+      args->last_best_rd.full_rd = curr_rd;
+      int mv_rate = 0;
+      if (cm->seq_params.enable_adaptive_mvd && allow_amvd_mode(mbmi->mode)) {
+        const int is_adaptive_mvd = enable_adaptive_mvd_resolution(cm, mbmi);
+        const int jmvd_base_ref_list = get_joint_mvd_base_ref_list(cm, mbmi);
+        for (int ref = 0; ref < 1 + has_second_ref(mbmi); ++ref) {
+          if (have_newmv_in_each_reference(mbmi->mode) ||
+              (ref == 0 &&
+               (mbmi->mode == NEW_NEARMV || mbmi->mode == NEW_NEARMV_OPTFLOW ||
+                (is_joint_mvd_coding_mode(mbmi->mode) &&
+                 jmvd_base_ref_list == 0))) ||
+              (ref == 1 &&
+               (mbmi->mode == NEAR_NEWMV || mbmi->mode == NEAR_NEWMV_OPTFLOW ||
+                (is_joint_mvd_coding_mode(mbmi->mode) &&
+                 jmvd_base_ref_list == 1)))) {
+            const int_mv ref_mv = av2_get_ref_mv(x, ref);
+            mv_rate += av2_mv_bit_cost(&mbmi->mv[ref].as_mv, &ref_mv.as_mv,
+                                       mbmi->pb_mv_precision, &x->mv_costs,
+                                       MV_COST_WEIGHT, is_adaptive_mvd);
+          }
+        }
+      }
+      args->last_mv_rate = mv_rate;
+    }
     update_inter_mode_rd(args, mbmi, curr_rd, 0);
     if (curr_rd < *ref_best_rd) {
       *ref_best_rd = curr_rd;
@@ -10554,6 +10604,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     args.single_comp_cost = real_compmode_cost;
     args.ref_frame_cost = ref_frame_cost;
 
+    args.last_best_rd.fast_rd = INT64_MAX;
+    args.last_best_rd.full_rd = INT64_MAX;
+
     const int num_amvd_modes = get_num_amvd_modes(
         enable_adaptive_mvd, inter_sf->prune_amvd, this_mode,
         apply_dry_pass_shortcuts, inter_sf->skip_amvd_search_in_dry_pass);
@@ -10631,6 +10684,19 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
           // pyramid_level >= 2, skip AMVD unless non-AMVD NEWMV is currently
           // the best mode.
           continue;
+        }
+      }
+
+      if (mbmi->use_amvd && (args.last_best_rd.fast_rd != INT64_MAX ||
+                             args.last_best_rd.full_rd != INT64_MAX)) {
+        if (args.last_best_rd.full_rd != INT64_MAX) {
+          int last_mv_cost = RDCOST(x->rdmult, args.last_mv_rate, 0);
+          if (args.last_best_rd.full_rd - last_mv_cost > search_state.best_rd)
+            continue;
+        } else if (args.last_best_rd.fast_rd != INT64_MAX) {
+          int last_mv_cost = RDCOST(x->rdmult, args.last_mv_rate, 0);
+          if (args.last_best_rd.fast_rd - last_mv_cost > search_state.best_rd)
+            continue;
         }
       }
 

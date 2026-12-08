@@ -183,6 +183,9 @@ typedef struct {
    */
   InterModeRdPair (*single_inter_rd)[NUM_USE_AMVD_OPTIONS][SINGLE_REF_FRAMES];
 
+  InterModeRdPair last_best_rd;
+  int last_mv_rate;
+
   /*!
    * An integer value 0 or 1 which indicates whether or not to skip the motion
    * mode search and default to SIMPLE_TRANSLATION as a speed feature.
