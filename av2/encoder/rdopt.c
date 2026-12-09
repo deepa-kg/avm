@@ -2227,6 +2227,176 @@ static AVM_INLINE void update_inter_mode_rd(HandleInterModeArgs *args,
   if (rd < *p) *p = rd;
 }
 
+// Asymmetric NEAR/NEW compound modes default to AMVD enabled, so the
+// use_amvd loop counter runs inverted for them.
+static AVM_INLINE int is_amvd_inverted_mode(PREDICTION_MODE mode) {
+  return mode == NEW_NEARMV || mode == NEAR_NEWMV ||
+         mode == NEAR_NEWMV_OPTFLOW || mode == NEW_NEARMV_OPTFLOW;
+}
+
+// Computes the minimum nonzero single-leg AMVD MVD rate cost for the current
+// block (weighted by MV_COST_WEIGHT >> 7, matching av2_mv_bit_cost()). MVD
+// sign derivation is never allowed when AMVD is active, so every active NEW
+// leg must pay at least this cost.
+static AVM_INLINE int compute_min_amvd_mvd_rate(const MvCosts *mv_costs) {
+  int min_raw_cost = INT_MAX;
+  const int min_row_sign = AVMMIN(mv_costs->amvd_index_sign_cost[0][0],
+                                  mv_costs->amvd_index_sign_cost[0][1]);
+  const int min_col_sign = AVMMIN(mv_costs->amvd_index_sign_cost[1][0],
+                                  mv_costs->amvd_index_sign_cost[1][1]);
+  for (int idx = 1; idx <= MAX_AMVD_INDEX; ++idx) {
+    const int row_cost = mv_costs->amvd_index_mag_cost[idx][0] + min_row_sign;
+    const int col_cost = mv_costs->amvd_index_mag_cost[0][idx] + min_col_sign;
+    min_raw_cost = AVMMIN(min_raw_cost, AVMMIN(row_cost, col_cost));
+  }
+  assert(min_raw_cost >= 0 && min_raw_cost < INT_MAX);
+  return (int)ROUND_POWER_OF_TWO_64((int64_t)min_raw_cost * MV_COST_WEIGHT, 7);
+}
+
+// Returns true when NEW_NEWMV* (use_amvd == 0) skips joint motion search
+// (reusing single-ref MVs) while use_amvd == 1 runs
+// av2_amvd_joint_motion_search.
+static AVM_INLINE bool is_unsearched_new_newmv(const AV2_COMP *cpi,
+                                               const MB_MODE_INFO *mbmi) {
+  return (mbmi->mode == NEW_NEWMV || mbmi->mode == NEW_NEWMV_OPTFLOW) &&
+         cpi->sf.inter_sf.comp_inter_joint_search_thresh >
+             mbmi->sb_type[PLANE_TYPE_Y];
+}
+
+// Adjusts a non-AMVD (use_amvd == 0) RD value for syntax costs that differ
+// between use_amvd == 0 and use_amvd == 1 (MVD rate, flexible MV precision
+// rate, AMVD flag delta, conservative AMVD MVD rate, and for JOINT_NEWMV*
+// compound-type and JMVD scale-mode costs).
+static AVM_INLINE int64_t compute_amvd_adjusted_rd(
+    const AV2_COMP *cpi, const MACROBLOCK *x, const MB_MODE_INFO *mbmi,
+    const HandleInterModeArgs *args, int tmp_rate_mv, int64_t rd) {
+  int mv_rate = tmp_rate_mv;
+  // handle_warp_causal_mode() overwrites tmp_rate_mv with a single ref's MV
+  // rate when refining NEW_NEWMV, so recompute the two-ref sum in that case.
+  if (mbmi->motion_mode == WARP_CAUSAL && mbmi->mode == NEW_NEWMV) {
+    mv_rate = 0;
+    for (int ref = 0; ref < 2; ++ref) {
+      const int_mv ref_mv = av2_get_ref_mv(x, ref);
+      mv_rate += av2_mv_bit_cost(&mbmi->mv[ref].as_mv, &ref_mv.as_mv,
+                                 mbmi->pb_mv_precision, &x->mv_costs,
+                                 MV_COST_WEIGHT, 0);
+    }
+  }
+
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const ModeCosts *const mode_costs = &x->mode_costs;
+  const int amvd_index = amvd_mode_to_index(mbmi->mode);
+  assert(amvd_index >= 0);
+  const int amvd_ctx = get_amvd_context(xd);
+
+  const int removed_rate = mv_rate + args->cur_amvd_removable_rate +
+                           mode_costs->amvd_mode_cost[amvd_index][amvd_ctx][0];
+  int added_rate = mode_costs->amvd_mode_cost[amvd_index][amvd_ctx][1];
+  // Add only half of min_amvd_mvd_rate for searched modes to preserve a safety
+  // cushion when AMVD's cheaper MVD allows stepping to a lower-SSE MV, and
+  // omit it entirely when NEW_NEWMV* (use_amvd == 0) skipped joint search.
+  if (!is_unsearched_new_newmv(cpi, mbmi)) {
+    const int num_new_legs =
+        (mbmi->mode == NEW_NEWMV || mbmi->mode == NEW_NEWMV_OPTFLOW) ? 2 : 1;
+    added_rate += num_new_legs * (args->min_amvd_mvd_rate >> 1);
+  }
+  if (is_joint_mvd_coding_mode(mbmi->mode)) {
+    int min_jmvd_amvd_cost = mode_costs->jmvd_amvd_scale_mode_cost[0];
+    for (int s = 1; s < JOINT_AMVD_SCALE_FACTOR_CNT; ++s) {
+      min_jmvd_amvd_cost =
+          AVMMIN(min_jmvd_amvd_cost, mode_costs->jmvd_amvd_scale_mode_cost[s]);
+    }
+    added_rate += min_jmvd_amvd_cost;
+  }
+
+  assert(removed_rate >= 0 && added_rate >= 0);
+  return rd - RDCOST(x->rdmult, removed_rate, 0) +
+         RDCOST(x->rdmult, added_rate, 0);
+}
+
+// Updates the per-(mode, ref_frames) AMVD pruning lower bound from a non-AMVD
+// (use_amvd == 0) trial. Tracks the minimum adjusted RD separately for fast
+// (model) and full (transform) RD. Only full-plane model_rd calls should set
+// update_best_fast = 1 so args->best_fast_rd stays apples-to-apples.
+static AVM_INLINE void update_amvd_prune_rd(
+    const AV2_COMP *cpi, const MACROBLOCK *x, const MB_MODE_INFO *mbmi,
+    HandleInterModeArgs *args, int tmp_rate_mv, int64_t rd, int is_fast,
+    int update_best_fast, int eval_motion_mode) {
+  if (eval_motion_mode) return;
+  if (is_fast && update_best_fast && rd < args->best_fast_rd) {
+    args->best_fast_rd = rd;
+  }
+
+  const AV2_COMMON *const cm = &cpi->common;
+  if (!cm->seq_params.enable_adaptive_mvd || mbmi->use_amvd ||
+      !allow_amvd_mode(mbmi->mode) || is_amvd_inverted_mode(mbmi->mode)) {
+    return;
+  }
+
+  const int64_t no_mvd_rd =
+      compute_amvd_adjusted_rd(cpi, x, mbmi, args, tmp_rate_mv, rd);
+  int64_t *const slot = is_fast ? &args->last_best_no_mvd_rd.fast_rd
+                                : &args->last_best_no_mvd_rd.full_rd;
+  if (no_mvd_rd < *slot) *slot = no_mvd_rd;
+}
+
+// Records the AMVD-adjusted skip RD for a non-AMVD (use_amvd == 0) trial that
+// was rejected by txfm_rd_gate_level before model or transform RD evaluation.
+static AVM_INLINE void update_amvd_prune_skip_rd(
+    const AV2_COMP *cpi, const MACROBLOCK *x, const MB_MODE_INFO *mbmi,
+    HandleInterModeArgs *args, int tmp_rate_mv, int64_t skip_rd,
+    int eval_motion_mode) {
+  if (eval_motion_mode) return;
+  const AV2_COMMON *const cm = &cpi->common;
+  if (!cm->seq_params.enable_adaptive_mvd || mbmi->use_amvd ||
+      !allow_amvd_mode(mbmi->mode) || is_amvd_inverted_mode(mbmi->mode) ||
+      is_unsearched_new_newmv(cpi, mbmi)) {
+    return;
+  }
+
+  const int64_t no_mvd_skip_rd =
+      compute_amvd_adjusted_rd(cpi, x, mbmi, args, tmp_rate_mv, skip_rd);
+  if (no_mvd_skip_rd < args->last_best_no_mvd_skip_rd) {
+    args->last_best_no_mvd_skip_rd = no_mvd_skip_rd;
+  }
+}
+
+// Returns true if the AMVD (use_amvd == 1) iteration of a non-inverted mode
+// (NEWMV, NEW_NEWMV*, JOINT_NEWMV*) can be skipped because every populated
+// non-AMVD lower bound (full_rd, fast_rd, or skip_rd) already exceeds its
+// reference threshold.
+static AVM_INLINE bool prune_amvd_by_no_mvd_rd(
+    const AV2_COMP *cpi, MACROBLOCK *x, BLOCK_SIZE bsize,
+    const HandleInterModeArgs *args, const InterModeSearchState *search_state) {
+  const int64_t best_rd = search_state->best_rd;
+  if (best_rd == INT64_MAX) return false;
+
+  const bool has_full = (args->last_best_no_mvd_rd.full_rd != INT64_MAX);
+  const bool has_fast = (args->last_best_no_mvd_rd.fast_rd != INT64_MAX);
+  const bool has_skip = (args->last_best_no_mvd_skip_rd != INT64_MAX);
+  if (!has_full && !has_fast && !has_skip) return false;
+
+  if (!has_full && !has_fast) {
+    if (cpi->sf.inter_sf.txfm_rd_gate_level &&
+        search_state->best_skip_rd[0] != INT64_MAX &&
+        !check_txfm_eval(x, bsize, search_state->best_skip_rd[0],
+                         args->last_best_no_mvd_skip_rd,
+                         cpi->sf.inter_sf.txfm_rd_gate_level, 0)) {
+      return true;
+    }
+    return false;
+  }
+
+  if (has_full && args->last_best_no_mvd_rd.full_rd <= best_rd) return false;
+  if (has_fast) {
+    const int64_t fast_thresh = args->best_fast_rd != INT64_MAX
+                                    ? AVMMAX(args->best_fast_rd, best_rd)
+                                    : best_rd;
+    if (args->last_best_no_mvd_rd.fast_rd <= fast_thresh) return false;
+  }
+  return true;
+}
+
 // Priority list of cross compound reference pairs ordered based on selection
 // frequency.
 static const int comp_ref_priority[15][2] = {
@@ -3130,6 +3300,8 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       sse_y = x->pred_sse[COMPACT_INDEX0_NRS(xd->mi[0]->ref_frame[0])];
     }
     est_rd = RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
+    update_amvd_prune_rd(cpi, x, mbmi, args, tmp_rate_mv, est_rd, 1, 1,
+                         eval_motion_mode);
     if (est_rd * 0.80 > *best_est_rd) {
       mbmi->ref_frame[1] = base_mbmi->ref_frame[1];
       return -1;
@@ -3169,9 +3341,14 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       skip_rdy = RDCOST(x->rdmult, rd_stats->rate, (sse_y << 4));
       int eval_txfm = check_txfm_eval(x, bsize, ref_skip_rd[0], skip_rd,
                                       cpi->sf.inter_sf.txfm_rd_gate_level, 0);
-      if (!eval_txfm) return -1;
+      if (!eval_txfm) {
+        update_amvd_prune_skip_rd(cpi, x, mbmi, args, tmp_rate_mv, skip_rd,
+                                  eval_motion_mode);
+        return -1;
+      }
     }
 
+    int64_t est_rd = INT64_MAX;
     if (ctx->enable_tx_prune) {
       int est_residue_cost = 0;
       int64_t est_dist = 0;
@@ -3179,24 +3356,38 @@ static AVM_INLINE int evaluate_motion_mode_trial(
       model_rd_sb_fn[MODELRD_TYPE_MOTION_MODE_RD](
           cpi, bsize, x, xd, 0, num_planes - 1, &est_residue_cost, &est_dist,
           NULL, &curr_sse, NULL, NULL, NULL);
-      int64_t est_rd =
-          RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
+      est_rd = RDCOST(x->rdmult, rd_stats->rate + est_residue_cost, est_dist);
+      if (!eval_motion_mode && est_rd < args->best_fast_rd) {
+        args->best_fast_rd = est_rd;
+      }
       update_inter_mode_rd(args, mbmi, est_rd, 1);
       if (prune_motion_mode(est_rd, top_motion_mode_model_rd, cm, xd, bsize,
-                            x->inter_mode_prune_top))
+                            x->inter_mode_prune_top)) {
+        update_amvd_prune_rd(cpi, x, mbmi, args, tmp_rate_mv, est_rd, 1, 0,
+                             eval_motion_mode);
         return -1;
+      }
     }
 
     // Do transform search
     if (!av2_txfm_search(cpi, x, bsize, rd_stats, rd_stats_y, rd_stats_uv,
                          rd_stats->rate, ctx->enable_tx_prune ? 0 : 1,
                          *ref_best_rd)) {
+      if (est_rd != INT64_MAX) {
+        update_amvd_prune_rd(cpi, x, mbmi, args, tmp_rate_mv, est_rd, 1, 0,
+                             eval_motion_mode);
+      } else if (skip_rd != INT64_MAX) {
+        update_amvd_prune_skip_rd(cpi, x, mbmi, args, tmp_rate_mv, skip_rd,
+                                  eval_motion_mode);
+      }
       if (rd_stats_y->rate == INT_MAX && trial->mode_index == 0) {
         return 1;  // Fatal: caller should return INT64_MAX
       }
       return -1;
     }
     const int64_t curr_rd = RDCOST(x->rdmult, rd_stats->rate, rd_stats->dist);
+    update_amvd_prune_rd(cpi, x, mbmi, args, tmp_rate_mv, curr_rd, 0, 0,
+                         eval_motion_mode);
     update_inter_mode_rd(args, mbmi, curr_rd, 0);
     if (curr_rd < *ref_best_rd) {
       *ref_best_rd = curr_rd;
@@ -5353,12 +5544,21 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
   }
   assert(check_mv_precision(cm, mbmi, x));
 
+  env->args->cur_amvd_removable_rate = flex_mv_cost[mbmi->pb_mv_precision];
+  if (is_joint_mvd_coding_mode(mbmi->mode)) {
+    env->args->cur_amvd_removable_rate += jmvd_scale_mode_cost;
+  }
+
   const int like_nearest =
       (mbmi->mode == NEARMV || mbmi->mode == WARPMV ||
        mbmi->mode == NEAR_NEARMV_OPTFLOW || mbmi->mode == NEAR_NEARMV) &&
       mbmi->ref_mv_idx[0] == 0 && mbmi->ref_mv_idx[1] == 0;
   if (RDCOST(x->rdmult, rd_stats->rate, 0) > *search_state->ref_best_rd &&
       !like_nearest) {
+    if (av2_check_newmv_joint_nonzero(cm, x)) {
+      update_amvd_prune_rd(cpi, x, mbmi, env->args, tmp_rate_mv,
+                           RDCOST(x->rdmult, rd_stats->rate, 0), 0, 0, 0);
+    }
     return;
   }
 
@@ -5400,6 +5600,9 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
         &compmode_interinter_cost, env->rd_buffers, env->orig_dst, env->tmp_dst,
         &tmp_rate_mv, rd_stats, env->skip_rd, &skip_build_pred);
     if (not_best_mode) return;
+    if (is_joint_mvd_coding_mode(mbmi->mode)) {
+      env->args->cur_amvd_removable_rate += compmode_interinter_cost;
+    }
   }
 
   if (cm->features.enable_cwp && is_comp_pred &&
@@ -5433,6 +5636,14 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
     } else if (cpi->sf.inter_sf.model_based_post_interp_filter_breakout &&
                *search_state->ref_best_rd != INT64_MAX &&
                (rd >> 3) * 3 > *search_state->ref_best_rd) {
+      if (rd != INT64_MAX && !is_unsearched_new_newmv(cpi, mbmi) &&
+          av2_check_newmv_joint_nonzero(cm, x)) {
+        const int64_t interp_fast_lb =
+            ((rd >> 3) * 3) +
+            RDCOST(x->rdmult, rd_stats->rate + compmode_interinter_cost, 0);
+        update_amvd_prune_rd(cpi, x, mbmi, env->args, tmp_rate_mv,
+                             interp_fast_lb, 1, 0, 0);
+      }
       restore_dst_buf(xd, *env->orig_dst, num_planes);
       return;
     }
@@ -5478,6 +5689,11 @@ static void evaluate_inter_predictor(AV2_COMP *const cpi,
                  (rd_stats->rate == base_rate && tmp_rate_mv == 0)));
 
   env->args->skip_motion_mode = it_ctx->skip_motion_mode_value;
+  env->args->cur_amvd_removable_rate = flex_mv_cost[mbmi->pb_mv_precision];
+  if (is_joint_mvd_coding_mode(mbmi->mode)) {
+    env->args->cur_amvd_removable_rate +=
+        compmode_interinter_cost + jmvd_scale_mode_cost;
+  }
   ret_val = motion_mode_rd(
       cpi, tile_data, x, bsize, rd_stats, rd_stats_y, rd_stats_uv, env->args,
       *search_state->ref_best_rd, env->skip_rd, &tmp_rate_mv, env->orig_dst,
@@ -9852,13 +10068,6 @@ static_assert(sizeof(ref_frame_centric_eval_order) /
                   210,
               "ref_frame_centric_eval_order size changed; audit callers.");
 
-// Asymmetric NEAR/NEW compound modes default to AMVD enabled, so the
-// use_amvd loop counter runs inverted for them.
-static AVM_INLINE int is_amvd_inverted_mode(PREDICTION_MODE mode) {
-  return mode == NEW_NEARMV || mode == NEAR_NEWMV ||
-         mode == NEAR_NEWMV_OPTFLOW || mode == NEW_NEARMV_OPTFLOW;
-}
-
 // Returns true if any rectangular (HORZ or VERT) sub-block of `bsize` at
 // (mi_row, mi_col) has a previously searched partition recorded.
 static bool has_searched_rect_subblock(MACROBLOCK *x, int mi_row, int mi_col,
@@ -10110,6 +10319,12 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
   args.single_inter_rd = inter_sf->prune_newmv_modes_using_prior_rd
                              ? search_state.single_inter_rd
                              : NULL;
+  args.last_best_no_mvd_rd.fast_rd = INT64_MAX;
+  args.last_best_no_mvd_rd.full_rd = INT64_MAX;
+  args.last_best_no_mvd_skip_rd = INT64_MAX;
+  args.best_fast_rd = INT64_MAX;
+  args.cur_amvd_removable_rate = 0;
+  args.min_amvd_mvd_rate = 0;
   args.skip_motion_mode = 0;
   args.inter_intra_mode = interintra_modes;
   args.interp_filter_stats_idx = 0;
@@ -10353,6 +10568,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
       !inter_sf->prune_amvd || cm->current_frame.pyramid_level < 3;
   const int enable_adaptive_mvd =
       cm->seq_params.enable_adaptive_mvd && amvd_pyr_allowed;
+  if (enable_adaptive_mvd) {
+    args.min_amvd_mvd_rate = compute_min_amvd_mvd_rate(&x->mv_costs);
+  }
   const int bru_enabled = cm->bru.enabled;
   const int bru_update_ref_idx = cm->bru.update_ref_idx;
   const int tip_allowed = is_tip_allowed(cm, xd);
@@ -10536,6 +10754,9 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
     // Point to variables that are maintained between loop iterations
     args.single_comp_cost = real_compmode_cost;
     args.ref_frame_cost = ref_frame_cost;
+    args.last_best_no_mvd_rd.fast_rd = INT64_MAX;
+    args.last_best_no_mvd_rd.full_rd = INT64_MAX;
+    args.last_best_no_mvd_skip_rd = INT64_MAX;
 
     const int num_amvd_modes = get_num_amvd_modes(
         enable_adaptive_mvd, inter_sf->prune_amvd, this_mode,
@@ -10615,6 +10836,11 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
           // the best mode.
           continue;
         }
+      }
+
+      if (mbmi->use_amvd && !amvd_inverted &&
+          prune_amvd_by_no_mvd_rd(cpi, x, bsize, &args, &search_state)) {
+        continue;
       }
 
       // Skip single-ref NEWMV / WARP_NEWMV when prior-mode RD for this

@@ -184,6 +184,40 @@ typedef struct {
   InterModeRdPair (*single_inter_rd)[NUM_USE_AMVD_OPTIONS][SINGLE_REF_FRAMES];
 
   /*!
+   * Minimum RD lower bound across non-AMVD (use_amvd == 0) trials of the
+   * current (mode, ref_frames) tuple, after deducting syntax costs that
+   * switching to AMVD (use_amvd == 1) can eliminate (MVD rate, flexible MV
+   * precision rate, AMVD flag delta, and for JOINT_NEWMV* compound-type and
+   * JMVD scale-mode rate deltas) and adding the minimum nonzero AMVD MVD rate.
+   */
+  InterModeRdPair last_best_no_mvd_rd;
+
+  /*!
+   * Minimum AMVD-adjusted skip RD across non-AMVD (use_amvd == 0) trials of
+   * the current (mode, ref_frames) tuple rejected by txfm_rd_gate_level.
+   */
+  int64_t last_best_no_mvd_skip_rd;
+
+  /*!
+   * Minimum fast (model-based) RD seen across all inter mode trials evaluated
+   * so far in av2_rd_pick_inter_mode_sb().
+   */
+  int64_t best_fast_rd;
+
+  /*!
+   * Syntax rate of the current predictor candidate that is eliminated when
+   * switching from use_amvd == 0 to use_amvd == 1 (flexible MV precision cost,
+   * and for JOINT_NEWMV* compound-type and JMVD scale-mode costs).
+   */
+  int cur_amvd_removable_rate;
+
+  /*!
+   * Minimum nonzero single-leg AMVD MVD rate cost for the current block,
+   * weighted identically to av2_mv_bit_cost().
+   */
+  int min_amvd_mvd_rate;
+
+  /*!
    * An integer value 0 or 1 which indicates whether or not to skip the motion
    * mode search and default to SIMPLE_TRANSLATION as a speed feature.
    */
